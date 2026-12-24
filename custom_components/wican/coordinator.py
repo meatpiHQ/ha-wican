@@ -28,6 +28,9 @@ from .const import (
     LAST_SEEN_KEY,
     MAX_COORDINATOR_KEYS,
     MIN_DEVICE_STALE_SECONDS,
+    PUSH_MARKER_KEYS,
+    PUSH_SNAPSHOT_KEY,
+    PUSH_SOURCE_KEY,
     WICAN_DATA_UPDATE_INTERVAL,
 )
 from .sleep import DeviceSleep, says_short_wake, updated_sleep
@@ -98,6 +101,12 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.config_entry = config_entry
         self._data: dict[str, Any] = {}
         self._last_push: datetime | None = None
+        # What the latest push carried: a counter and its top-level keys.
+        # The data dict keeps keys an older push set, so an entity cannot
+        # tell from it alone whether its own key was in the latest push.
+        self._push_count = 0
+        self._last_push_keys: frozenset[str] = frozenset()
+        self._last_push_mode: str | None = None
         # The silences that ended since the catch-up last asked: (the last
         # push before, the push that ended it), epoch seconds. The time
         # between the two has no states of this device's sensors; the
@@ -134,6 +143,27 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Hand over the silences that ended since the last call."""
         gaps, self._data_gaps = self._data_gaps, []
         return gaps
+
+    @property
+    def push_count(self) -> int:
+        """Return how many pushes this run has processed."""
+        return self._push_count
+
+    @property
+    def last_push_keys(self) -> frozenset[str]:
+        """Return the top-level keys of the latest push."""
+        return self._last_push_keys
+
+    @property
+    def last_push_mode(self) -> str | None:
+        """Return what the latest push says about itself.
+
+        ``"snapshot"``: the body is a complete snapshot, so a value missing
+        from it has no current value on the device. ``"mesh"``: it came
+        over a slow mesh link, where partial pushes are normal. None: no
+        marker (changed-values mode, older firmware); absence means nothing.
+        """
+        return self._last_push_mode
 
     @property
     def device_online(self) -> bool | None:
@@ -391,6 +421,8 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # the dict without bound (dynamic PID *sensors* are already capped;
         # this bounds the raw data they are fed from).
         for key, value in data.items():
+            if key in PUSH_MARKER_KEYS:
+                continue
             if key in self._data or len(self._data) < MAX_COORDINATOR_KEYS:
                 self._data[key] = value
             elif not self._key_cap_warned:
@@ -411,6 +443,14 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_push = dt_util.utcnow()
         if not self.last_update_success and not self._sleep.asleep:
             _LOGGER.info("%s is pushing again", self.config_entry.title)
+        self._push_count += 1
+        self._last_push_keys = frozenset(data) - PUSH_MARKER_KEYS
+        if data.get(PUSH_SNAPSHOT_KEY) is True:
+            self._last_push_mode = "snapshot"
+        elif data.get(PUSH_SOURCE_KEY) == "mesh":
+            self._last_push_mode = "mesh"
+        else:
+            self._last_push_mode = None
 
         # Notify all entities that data has been updated (also marks the
         # coordinator successful again, recovering from any stale state).

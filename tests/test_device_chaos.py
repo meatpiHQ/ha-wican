@@ -241,8 +241,12 @@ async def test_null_values_everywhere(device: MeatPiDeviceSimulator) -> None:
         },
     )
     assert resp.status == HTTPStatus.NO_CONTENT
-    # Null voltage clears the reading; the binary sensor keeps its last state.
-    assert device.hass.states.get("sensor.wican_sim_battery_voltage").state == "unknown"
+    # A null says the value went away: the reading is unavailable (it used
+    # to read unknown); the binary sensor keeps its last state.
+    assert (
+        device.hass.states.get("sensor.wican_sim_battery_voltage").state
+        == "unavailable"
+    )
     assert device.hass.states.get("binary_sensor.wican_sim_ecu_online").state == "on"
 
 

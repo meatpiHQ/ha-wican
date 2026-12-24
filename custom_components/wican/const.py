@@ -403,6 +403,13 @@ MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 # a buggy firmware emitting rotating keys must not grow memory forever.
 MAX_COORDINATOR_KEYS = 32
 
+# Top-level keys of a push that describe the push, not the device: the
+# firmware marks a complete snapshot, the mesh blueprint marks its relay.
+# Never stored as data.
+PUSH_SNAPSHOT_KEY = "snapshot"
+PUSH_SOURCE_KEY = "source"
+PUSH_MARKER_KEYS = frozenset({PUSH_SNAPSHOT_KEY, PUSH_SOURCE_KEY})
+
 # Device API levels (capability probe result)
 API_LEVEL_LEGACY = 0  # webhook-only firmware (pre-V6)
 API_LEVEL_V6 = 6  # full /api/* HTTP surface
