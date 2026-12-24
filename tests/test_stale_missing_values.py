@@ -1,8 +1,8 @@
 """A reading missing from a push is retired only when the push says so.
 
 The firmware marks a complete snapshot (``"snapshot": true``): a value
-missing from it has no current value. The mesh blueprint marks its relay
-(``"source": "mesh"``): partial pushes are normal there, so a key is retired
+missing from it has no current value. A reduced push (a slow or metered link,
+a relay) marks itself (``"partial": true``): a key missing from it is retired
 after the staleness threshold. Any other push (changed-values mode, older
 firmware) omits unchanged values for hours and never retires anything.
 """
@@ -31,7 +31,7 @@ CONFIG = {
     "FUEL": {"unit": "%", "class": "none"},
 }
 SNAPSHOT = {"snapshot": True}
-MESH = {"source": "mesh"}
+PARTIAL = {"partial": True}
 KEEP = {CONF_POST_INTERVAL: 15, CONF_KEEP_LAST_VALUES: True}
 
 
@@ -160,10 +160,10 @@ async def test_snapshot_without_the_status_section_keeps_status(
     assert _state(hass, BATTERY) == "12.4"
 
 
-# -- mesh pushes: retire past the threshold ------------------------------
+# -- partial pushes: retire past the threshold ------------------------------
 
 
-async def test_mesh_gap_inside_the_threshold_keeps_the_value(
+async def test_partial_gap_inside_the_threshold_keeps_the_value(
     device: MeatPiDeviceSimulator, hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,
 ) -> None:
@@ -171,13 +171,13 @@ async def test_mesh_gap_inside_the_threshold_keeps_the_value(
     await device.push_and_settle(_full(device))
     freezer.tick(timedelta(seconds=device.coordinator.staleness_threshold() - 5))
 
-    await device.push_and_settle(_soc_only(device, **MESH))
+    await device.push_and_settle(_soc_only(device, **PARTIAL))
 
     assert _state(hass, FUEL) == "13"
     assert _state(hass, UPTIME) == "5025"
 
 
-async def test_mesh_absence_past_the_threshold_retires_pid_and_status(
+async def test_partial_absence_past_the_threshold_retires_pid_and_status(
     device: MeatPiDeviceSimulator, hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,
 ) -> None:
@@ -185,31 +185,31 @@ async def test_mesh_absence_past_the_threshold_retires_pid_and_status(
     await device.push_and_settle(_full(device))
     _past(device, freezer)
 
-    await device.push_and_settle(_soc_only(device, **MESH))
+    await device.push_and_settle(_soc_only(device, **PARTIAL))
 
     assert _state(hass, FUEL) == "unavailable"
     assert _state(hass, SOC) == "79"
-    # The mesh push has no status section at all: nothing is said about
+    # The partial push has no status section at all: nothing is said about
     # the status keys yet.
     assert _state(hass, UPTIME) == "5025"
 
     await device.push_and_settle(
         {
             "status": {"device_id": device.device_id, "batt_voltage": "12.7V"},
-            **MESH,
+            **PARTIAL,
         },
     )
     assert _state(hass, BATTERY) == "12.7"
     assert _state(hass, UPTIME) == "unavailable"
 
-    await device.push_and_settle({**device.status(uptime="00:00:09"), **MESH})
+    await device.push_and_settle({**device.status(uptime="00:00:09"), **PARTIAL})
     assert _state(hass, UPTIME) == "9"
 
 
 # -- keep_last_values keeps in every case --------------------------------
 
 
-@pytest.mark.parametrize("marker", [SNAPSHOT, MESH, {}])
+@pytest.mark.parametrize("marker", [SNAPSHOT, PARTIAL, {}])
 async def test_keep_last_values_keeps_in_every_case(
     device: MeatPiDeviceSimulator, hass: HomeAssistant,
     freezer: FrozenDateTimeFactory, marker: dict[str, Any],
@@ -291,20 +291,20 @@ async def test_markers_are_not_stored_as_data(
     device: MeatPiDeviceSimulator, hass: HomeAssistant,
 ) -> None:
     await device.async_setup()
-    await device.push_and_settle({**_full(device), **SNAPSHOT, **MESH})
+    await device.push_and_settle({**_full(device), **SNAPSHOT, **PARTIAL})
 
     coordinator = device.coordinator
     assert "snapshot" not in coordinator.data
-    assert "source" not in coordinator.data
+    assert "partial" not in coordinator.data
     assert coordinator.last_push_mode == "snapshot"
     assert "snapshot" not in coordinator.last_push_keys
-    await device.push_and_settle(_soc_only(device, **MESH))
-    assert coordinator.last_push_mode == "mesh"
+    await device.push_and_settle(_soc_only(device, **PARTIAL))
+    assert coordinator.last_push_mode == "partial"
     await device.push_and_settle(_soc_only(device))
     assert coordinator.last_push_mode is None
     # A mode never lingers into the next push, and a non-boolean snapshot
-    # or other source is no marker.
-    await device.push_and_settle(_soc_only(device, snapshot="yes", source="x"))
+    # or partial is no marker.
+    await device.push_and_settle(_soc_only(device, snapshot="yes", partial="yes"))
     assert coordinator.last_push_mode is None
 
 

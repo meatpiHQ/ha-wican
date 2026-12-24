@@ -30,7 +30,7 @@ from .const import (
     MIN_DEVICE_STALE_SECONDS,
     PUSH_MARKER_KEYS,
     PUSH_SNAPSHOT_KEY,
-    PUSH_SOURCE_KEY,
+    PUSH_PARTIAL_KEY,
     WICAN_DATA_UPDATE_INTERVAL,
 )
 from .sleep import DeviceSleep, says_short_wake, updated_sleep
@@ -159,8 +159,9 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return what the latest push says about itself.
 
         ``"snapshot"``: the body is a complete snapshot, so a value missing
-        from it has no current value on the device. ``"mesh"``: it came
-        over a slow mesh link, where partial pushes are normal. None: no
+        from it has no current value on the device. ``"partial"``: a reduced
+        push (a slow or metered link, a relay) that carries only some values
+        by design. None: no
         marker (changed-values mode, older firmware); absence means nothing.
         """
         return self._last_push_mode
@@ -447,8 +448,8 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_push_keys = frozenset(data) - PUSH_MARKER_KEYS
         if data.get(PUSH_SNAPSHOT_KEY) is True:
             self._last_push_mode = "snapshot"
-        elif data.get(PUSH_SOURCE_KEY) == "mesh":
-            self._last_push_mode = "mesh"
+        elif data.get(PUSH_PARTIAL_KEY) is True:
+            self._last_push_mode = "partial"
         else:
             self._last_push_mode = None
 

@@ -699,8 +699,8 @@ class _StaleWhenAbsent:
     """Retire a reading whose key stopped appearing in the device's pushes.
 
     Only a push that says what its absence means retires a value: a
-    snapshot push (the device has no current value) at once, a mesh push
-    (partial by nature) once the key has been missing for longer than the
+    snapshot push (the device has no current value) at once, a partial push
+    (a reduced push by design) once the key has been missing for longer than the
     coordinator's staleness threshold. Unmarked pushes (changed-values
     mode, older firmware) omit unchanged values for hours and never retire
     anything. With the keep-last-values option the value stays instead,
@@ -749,7 +749,7 @@ class _StaleWhenAbsent:
             or (mode is None and not gone)
         ):
             return
-        if mode == "mesh" and not gone:
+        if mode == "partial" and not gone:
             if self._key_last_seen is None:
                 return
             age = (dt_util.utcnow() - self._key_last_seen).total_seconds()
@@ -1227,7 +1227,7 @@ class MeatPiPidSensorEntity(_StaleWhenAbsent, MeatPiEntity, RestoreSensor):
         # Always write, even when this PID is absent from the push, so
         # availability flips (health-check, keep-last-values option, the PID
         # retiring) render. An absent PID keeps its value unless the push
-        # says its absence means something (a snapshot, or a mesh push once
+        # says its absence means something (a snapshot, or a partial push once
         # the PID is past the staleness threshold) and keep-last-values is
         # off; then it is unavailable until the PID arrives again (see
         # _StaleWhenAbsent).

@@ -404,11 +404,11 @@ MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 MAX_COORDINATOR_KEYS = 32
 
 # Top-level keys of a push that describe the push, not the device: the
-# firmware marks a complete snapshot, the mesh blueprint marks its relay.
-# Never stored as data.
+# firmware marks a complete snapshot; a reduced push (a slow or metered
+# link, a relay) marks itself partial. Never stored as data.
 PUSH_SNAPSHOT_KEY = "snapshot"
-PUSH_SOURCE_KEY = "source"
-PUSH_MARKER_KEYS = frozenset({PUSH_SNAPSHOT_KEY, PUSH_SOURCE_KEY})
+PUSH_PARTIAL_KEY = "partial"
+PUSH_MARKER_KEYS = frozenset({PUSH_SNAPSHOT_KEY, PUSH_PARTIAL_KEY})
 
 # Device API levels (capability probe result)
 API_LEVEL_LEGACY = 0  # webhook-only firmware (pre-V6)
