@@ -271,6 +271,19 @@ async def test_turning_keep_off_retires_an_old_value(
     assert _state(hass, FUEL) == "unavailable"
 
 
+async def test_an_empty_value_is_never_marked_old(
+    device: MeatPiDeviceSimulator, hass: HomeAssistant,
+) -> None:
+    await device.async_setup(options=KEEP)
+    await device.push_and_settle(device.pids({"SOC": 80}, CONFIG))
+    await device.push_and_settle(
+        {**device.pids({"SOC": 79, "FUEL": None}, CONFIG), **SNAPSHOT},
+    )
+    await device.push_and_settle({**_soc_only(device), **SNAPSHOT})
+
+    assert "stale" not in hass.states.get(FUEL).attributes
+
+
 # -- the markers are not data --------------------------------------------
 
 

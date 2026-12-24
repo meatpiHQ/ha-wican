@@ -774,7 +774,7 @@ class _StaleWhenAbsent:
 
     def _old_value_attributes(self) -> dict[str, Any]:
         """``stale`` and ``last_read`` while a kept value is old, else none."""
-        if not self._key_old:
+        if not self._key_old or self._attr_native_value is None:  # type: ignore[attr-defined]
             return {}
         attrs: dict[str, Any] = {"stale": True}
         if self._key_last_seen is not None:
