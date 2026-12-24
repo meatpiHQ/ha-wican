@@ -1496,10 +1496,17 @@ async def async_setup_entry(  # noqa: C901, PLR0915
 
         # This push ended a silence gap: the device may have logged data to
         # its SD card while away, so backfill it into long-term statistics.
-        # (A gap that a push of a short wake ended is named here at the
-        # first push of the next normal wake: the coordinator holds it.)
+        # Or it ended a partial period: the values its partial pushes left
+        # out are in that log too. (A gap that a push of a short wake ended
+        # is named here at the first push of the next normal wake: the
+        # coordinator holds it.)
         if resumed_after_gap:
-            _schedule_history_sync(hass, entry, HISTORY_TRIGGER_PUSH)
+            trigger = getattr(coordinator, "catch_up_trigger", None)
+            _schedule_history_sync(
+                hass,
+                entry,
+                trigger if isinstance(trigger, str) else HISTORY_TRIGGER_PUSH,
+            )
 
         # Keep dispatcher for backward compatibility during migration
         async_dispatcher_send(hass, DOMAIN, webhook_id, data)

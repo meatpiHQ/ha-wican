@@ -25,6 +25,15 @@ Key building blocks:
   device's own words, warned once, taken back when a pull reads to the end
   again. The simulator reports the file it writes and its file count
   (`SimulatedDeviceApi.active_log_file`, `logger_extra`).
+- `test_partial_catch_up.py`: a time of partial pushes, filled like a gap
+  for the values those pushes left out. The period and its live keys in the
+  coordinator (capped, handed over in part when a catch-up runs inside it),
+  the catch-up at its end (held by a short wake, named in the record), the
+  live keys left out of the states and a silence inside it filling every
+  key (real recorder), stored gaps of the old form.
+- `test_partial_staleness.py`: the staleness threshold while pushes are
+  partial (`next_s`, the gaps seen, the normal threshold back at a full
+  push, a bad `next_s`).
 - `test_keep_last_values.py` — what entities show while the device is away:
   the keep-last-values option, the Connected sensor, and a device that went
   quiet across a Home Assistant restart.

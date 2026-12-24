@@ -86,7 +86,13 @@ WiCAN does not poll the vehicle from Home Assistant. Instead, the device
 If the device stops pushing (for example the car is parked and the adapter is in
 sleep mode), the entities are marked **unavailable** after several missed
 intervals, and become available again on the next push. Both are logged once at
-info level, not as errors. A repair issue is raised when Home Assistant cannot
+info level, not as errors. While the latest push was partial (`"partial": true`:
+a short list over a metered uplink, a mesh relay) the next one may come much
+later: the device counts as away only after 2.5 times the interval it said
+(`"next_s"` in the push, up to an hour) or, without one, 2.5 times the lower
+median of the last gaps seen between partial pushes (one real silence among them
+does not stretch it). A push that is not partial brings
+the usual threshold back. A repair issue is raised when Home Assistant cannot
 reach the device to register its webhook, the device is not sending data either,
 and it does not already hold the webhook settings it would be given (a new
 device, a changed Post Interval or Home Assistant address); it closes by itself
@@ -399,9 +405,21 @@ What to expect:
   log is reported in the diagnostics and imports nothing), an SD card, and
   a valid device clock (SNTP or the RTC).
 
-The sync runs automatically when the device reconnects after a gap (not in
-a wake of a few seconds in which it only sends something, such as a battery
-alert: the catch-up then waits for the next normal wake, see
+A time of **partial pushes** is filled in too. A push marked
+`"partial": true` (a slow mesh relay, or a short list of values sent over a
+metered LTE uplink) carries only some values, and Home Assistant is never
+silent through such a time, so there is no gap. From the first partial push
+to the first push that is not partial (the car is home again), the values
+those pushes left out are written from the log as states of that time. The
+values that did arrive in them were live: their logged values are left out
+of that time, so live and logged points never mix on one graph. A silence
+inside that time is a gap of its own and fills every value. Home Assistant
+does not remember a partial time across its own restart: one that was
+running then is filled from the restart on only.
+
+The sync runs automatically when the device reconnects after a gap or ends
+a time of partial pushes (not in a wake of a few seconds in which it only
+sends something, such as a battery alert: the catch-up then waits for the next normal wake, see
 [The battery alerts](#the-battery-alerts)) and
 shortly after Home Assistant starts; the **Catch up history** button on
 the device page runs it on request; both can be turned off per device in
@@ -410,7 +428,8 @@ the integration options. The diagnostics download carries the last run
 imported, the hours imported from the kept copy, the cursor, the
 follow-up, the device's logger state, and under `states` what the History
 fill did: whether it is active on this Home Assistant, the recorder
-database version, the states written, the spacing asked for and used, or
+database version, the gaps and partial periods it filled, the states
+written, the spacing asked for and used, or
 the reason it wrote none). It also carries the record of the catch-up,
 which is kept across restarts of Home Assistant: the last 40 runs with why
 each ran and how it ended, and the triggers that started no run. See
@@ -804,8 +823,9 @@ at `history_sync`:
   device said about its logger (the file it writes, how many log files its card
   holds, the format).
   - `trigger`: `push_after_silence` (the device pushed again after a silence of
-    five post intervals, two minutes at least), `device_reached` (Home Assistant
-    reached the device, at a start for example), `button` (Catch up history),
+    five post intervals, two minutes at least), `partial_period_ended` (the
+    first push that is not partial after partial ones), `device_reached` (Home
+    Assistant reached the device, at a start for example), `button` (Catch up history),
     `followup` (a run asked for more: the hour still running, or more rows than
     one run takes), `after_rate_limit` (a trigger within 30 seconds of the last
     run, run at the end of that time), `kept_hours` (hours kept before a

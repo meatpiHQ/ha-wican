@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import timedelta
 import logging
 from math import isfinite
 import re
+from statistics import median_low
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import MAX_LENGTH_STATE_STATE, Platform
@@ -24,13 +26,22 @@ from .const import (
     DEFAULT_POST_INTERVAL,
     DEVICE_STALE_FACTOR,
     DOMAIN,
+    HISTORY_DEVICE_SENSOR_KEYS,
+    HISTORY_DEVICE_SOURCE,
     HISTORY_GAPS_MAX,
+    HISTORY_PARTIAL_KEYS_MAX,
+    HISTORY_TRIGGER_PARTIAL,
+    HISTORY_TRIGGER_PUSH,
     LAST_SEEN_KEY,
     MAX_COORDINATOR_KEYS,
     MIN_DEVICE_STALE_SECONDS,
+    PARTIAL_GAPS_SEEN,
+    PARTIAL_INTERVAL_MAX,
+    PARTIAL_STALE_FACTOR,
     PUSH_MARKER_KEYS,
-    PUSH_SNAPSHOT_KEY,
+    PUSH_NEXT_KEY,
     PUSH_PARTIAL_KEY,
+    PUSH_SNAPSHOT_KEY,
     WICAN_DATA_UPDATE_INTERVAL,
 )
 from .sleep import DeviceSleep, says_short_wake, updated_sleep
@@ -42,6 +53,7 @@ if TYPE_CHECKING:
     from homeassistant.helpers.restore_state import StoredState
 
     from . import MeatPiConfigEntry
+    from .history_states import Gap
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +80,36 @@ def _parse_uptime_seconds(raw_value: str) -> int | None:
 # WiCAN is push-based via webhooks, so we don't need frequent polling
 # This is just for fallback/health check
 UPDATE_INTERVAL = timedelta(seconds=WICAN_DATA_UPDATE_INTERVAL)
+
+
+def _next_seconds(value: Any) -> float | None:
+    """A push's ``next_s``: seconds until its next push, or None when unusable."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not isfinite(value) or value <= 0:
+        return None
+    return float(min(value, PARTIAL_INTERVAL_MAX))
+
+
+def _pushed_names(data: dict[str, Any]) -> set[str]:
+    """The values a push carried, by the names the device logs them under.
+
+    A PID is logged by its name (its ``autopid_data`` key), a value of the
+    device itself as ``device.<key>`` (history.normalize_row). A key that
+    arrives as null counts too: its entity wrote a state at this push.
+    """
+    names: set[str] = set()
+    pids = data.get("autopid_data")
+    if isinstance(pids, dict):
+        names.update(key for key in pids if isinstance(key, str))
+    status = data.get("status")
+    if isinstance(status, dict):
+        names.update(
+            f"{HISTORY_DEVICE_SOURCE}.{key}"
+            for key in status
+            if key in HISTORY_DEVICE_SENSOR_KEYS
+        )
+    return names
 
 
 def _stored_state(hass: HomeAssistant, entity_id: str) -> StoredState | None:
@@ -111,7 +153,21 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # push before, the push that ended it), epoch seconds. The time
         # between the two has no states of this device's sensors; the
         # catch-up writes the logged values of that time (history.py).
-        self._data_gaps: list[tuple[float, float]] = []
+        self._data_gaps: list[Gap] = []
+        # The partial period running (history_states.py): since when, the
+        # keys that arrived in its partial pushes, and whether they were
+        # more than are kept (then the period is never filled).
+        self._partial_since: float | None = None
+        self._partial_keys: set[str] = set()
+        self._partial_too_many = False
+        # Why the catch-up that is due (or held for a normal wake) runs,
+        # and why the last one that came due did (HISTORY_TRIGGER_*).
+        self._catch_up_why: str | None = None
+        self._catch_up_trigger = HISTORY_TRIGGER_PUSH
+        # How long partial pushes take to come (staleness_threshold): what
+        # the latest one said (next_s) and the last gaps seen between them.
+        self._partial_next: float | None = None
+        self._partial_gaps_seen: deque[float] = deque(maxlen=PARTIAL_GAPS_SEEN)
         self._key_cap_warned = False
         self._keep_last_values = self._keep_last_values_option()
         # What the device last said about sleep (firmware 6.0.0-beta.17).
@@ -139,10 +195,31 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """What the device last said about sleep in its pushes."""
         return self._sleep
 
-    def take_data_gaps(self) -> list[tuple[float, float]]:
-        """Hand over the silences that ended since the last call."""
+    def take_data_gaps(self, until: float | None = None) -> list[Gap]:
+        """Hand over the silences and partial periods that ended since the last call.
+
+        A partial period still running is handed over up to ``until`` (now
+        when not given): the catch-up that asks reads the device's log up
+        to then and not again. The rest of the period goes on from there,
+        and the keys that arrived so far stay left out of it.
+        """
         gaps, self._data_gaps = self._data_gaps, []
+        if self._partial_since is not None and not self._partial_too_many:
+            end = dt_util.utcnow().timestamp() if until is None else until
+            if end > self._partial_since:
+                gaps.append((self._partial_since, end, frozenset(self._partial_keys)))
+                del gaps[:-HISTORY_GAPS_MAX]
+                self._partial_since = end
         return gaps
+
+    @property
+    def catch_up_trigger(self) -> str:
+        """Why the last catch-up this coordinator said was due is due.
+
+        ``push_after_silence`` or ``partial_period_ended`` (HISTORY_TRIGGER_*),
+        for the record of the catch-up (history_log.py).
+        """
+        return self._catch_up_trigger
 
     @property
     def push_count(self) -> int:
@@ -339,13 +416,30 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await super()._async_refresh(False, *args, **kwargs)
 
     def staleness_threshold(self) -> float:
-        """Return the seconds without a push after which the device is stale."""
+        """Return the seconds without a push after which the device is stale.
+
+        While the latest push was partial, the next may come later than the
+        post interval says: the threshold is then at least
+        PARTIAL_STALE_FACTOR times the interval expected, the push's
+        ``next_s`` or, without one (a mesh relay), the lower median of the
+        last gaps seen between partial pushes, so one real silence among
+        them does not stretch it. A key a partial push left out is
+        retired against this threshold as well (sensor._StaleWhenAbsent).
+        """
         post_interval = self.config_entry.options.get(
             CONF_POST_INTERVAL, DEFAULT_POST_INTERVAL,
         )
-        return float(
+        normal = float(
             max(post_interval * DEVICE_STALE_FACTOR, MIN_DEVICE_STALE_SECONDS),
         )
+        if self._last_push_mode != "partial":
+            return normal
+        expected = self._partial_next
+        if expected is None and self._partial_gaps_seen:
+            expected = median_low(self._partial_gaps_seen)
+        if expected is None:
+            return normal
+        return max(normal, PARTIAL_STALE_FACTOR * expected)
 
     @callback
     def async_update_listeners(self) -> None:
@@ -407,8 +501,10 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Detect a resumed-after-gap push BEFORE stamping the new push time.
         resumed_after_gap = False
+        now = dt_util.utcnow()
+        previous_push = self._last_push
+        previous_partial = self._last_push_mode == "partial"
         if self._last_push is not None:
-            now = dt_util.utcnow()
             elapsed = (now - self._last_push).total_seconds()
             resumed_after_gap = elapsed > self.staleness_threshold()
             if resumed_after_gap:
@@ -452,6 +548,10 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_push_mode = "partial"
         else:
             self._last_push_mode = None
+        partial_ended = self._note_partial_period(data, now.timestamp())
+        self._note_partial_interval(
+            data, previous_push if previous_partial else None, now,
+        )
 
         # Notify all entities that data has been updated (also marks the
         # coordinator successful again, recovering from any stale state).
@@ -473,9 +573,65 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # of its push before is stopped.
         self._schedule_staleness_check()
 
-        return self._catch_up_due(resumed_after_gap, data.get("status"))
+        return self._catch_up_due(
+            resumed_after_gap, data.get("status"), partial_ended=partial_ended,
+        )
 
-    def _catch_up_due(self, gap_ended: bool, status: Any) -> bool:
+    def _note_partial_interval(
+        self, data: dict[str, Any], previous: datetime | None, now: datetime,
+    ) -> None:
+        """Learn how long partial pushes take to come (staleness_threshold).
+
+        ``previous`` is the push before this one when that one was partial
+        too. A push that is not partial forgets it all: the normal
+        threshold holds again at once.
+        """
+        if self._last_push_mode != "partial":
+            self._partial_next = None
+            self._partial_gaps_seen.clear()
+            return
+        if previous is not None:
+            seen = (now - previous).total_seconds()
+            if seen > 0:
+                self._partial_gaps_seen.append(min(seen, float(PARTIAL_INTERVAL_MAX)))
+        self._partial_next = _next_seconds(data.get(PUSH_NEXT_KEY))
+
+    def _note_partial_period(self, data: dict[str, Any], now_ts: float) -> bool:
+        """Follow the partial period at this push; True when this push ended one.
+
+        A partial period runs from the first partial push after one that
+        is not, to the first push that is not partial again. Its partial
+        pushes carried some values only: the History fill writes the logged
+        values of the others for that time, like those of a silence, and
+        leaves out the keys that arrived (history_states.py).
+        """
+        if self._last_push_mode == "partial":
+            if self._partial_since is None:
+                self._partial_since = now_ts
+                self._partial_keys = set()
+                self._partial_too_many = False
+            if not self._partial_too_many:
+                self._partial_keys.update(_pushed_names(data))
+                if len(self._partial_keys) > HISTORY_PARTIAL_KEYS_MAX:
+                    # which keys were live is not known: never filled
+                    self._partial_too_many = True
+                    self._partial_keys = set()
+            return False
+        if self._partial_since is None:
+            return False
+        if not self._partial_too_many and now_ts > self._partial_since:
+            self._data_gaps.append(
+                (self._partial_since, now_ts, frozenset(self._partial_keys)),
+            )
+            del self._data_gaps[:-HISTORY_GAPS_MAX]
+        self._partial_since = None
+        self._partial_keys = set()
+        self._partial_too_many = False
+        return True
+
+    def _catch_up_due(
+        self, gap_ended: bool, status: Any, *, partial_ended: bool = False,
+    ) -> bool:
         """Whether the catch-up of a gap starts at this push.
 
         At the push that ended the gap, unless that push says the device is
@@ -485,12 +641,25 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         the first one of a normal wake, however soon after the short wake
         that one comes. The gap itself is kept until the log is read
         (take_data_gaps).
+
+        The end of a partial period starts it the same way: the values the
+        partial pushes left out are in the device's log. A silence that
+        ended too names the run (catch_up_trigger).
         """
+        if gap_ended:
+            self._catch_up_why = HISTORY_TRIGGER_PUSH
+        elif partial_ended and self._catch_up_why is None:
+            self._catch_up_why = HISTORY_TRIGGER_PARTIAL
+        ended = gap_ended or partial_ended
         if says_short_wake(status):
-            self._catch_up_waits = self._catch_up_waits or gap_ended
+            self._catch_up_waits = self._catch_up_waits or ended
             return False
         waited, self._catch_up_waits = self._catch_up_waits, False
-        return gap_ended or waited
+        why, self._catch_up_why = self._catch_up_why, None
+        if ended or waited:
+            self._catch_up_trigger = why or HISTORY_TRIGGER_PUSH
+            return True
+        return False
 
     def hold_catch_up(self) -> bool:
         """Hold a catch-up that is asked for while the device is in a short wake.
