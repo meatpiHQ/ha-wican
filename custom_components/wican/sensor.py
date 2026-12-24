@@ -703,14 +703,19 @@ class _StaleWhenAbsent:
     (partial by nature) once the key has been missing for longer than the
     coordinator's staleness threshold. Unmarked pushes (changed-values
     mode, older firmware) omit unchanged values for hours and never retire
-    anything. The keep-last-values option keeps the value in every case. A
-    retired entity stays unavailable (its old value dropped, never re-shown) until the key
+    anything. With the keep-last-values option the value stays instead,
+    marked old: the attributes ``stale: true`` and ``last_read`` (when the
+    device last sent it) appear until a fresh reading arrives, so a
+    dashboard can show it greyed with its time. They change only when a
+    value goes old or comes back, never on every push. A retired entity
+    stays unavailable (its old value dropped, never re-shown) until the key
     arrives again; a health-check or option change alone never brings it
     back.
     """
 
     _key_last_seen: datetime | None = None
     _key_stale = False
+    _key_old = False
     _pushes_handled = 0
 
     def _is_new_push(self) -> bool:
@@ -724,6 +729,7 @@ class _StaleWhenAbsent:
     def _key_arrived(self) -> None:
         self._key_last_seen = self.coordinator.last_push  # type: ignore[attr-defined]
         self._key_stale = False
+        self._key_old = False
 
     def _key_missed(self, section_present: bool, *, gone: bool = False) -> None:
         """Handle a push that did not carry a value for this entity's key.
@@ -735,11 +741,12 @@ class _StaleWhenAbsent:
         """
         coordinator = self.coordinator  # type: ignore[attr-defined]
         mode = coordinator.last_push_mode
+        keep = coordinator.keep_last_values
         if (
             self._key_stale
+            or (self._key_old and keep)
             or not section_present
             or (mode is None and not gone)
-            or coordinator.keep_last_values
         ):
             return
         if mode == "mesh" and not gone:
@@ -748,6 +755,10 @@ class _StaleWhenAbsent:
             age = (dt_util.utcnow() - self._key_last_seen).total_seconds()
             if age <= coordinator.staleness_threshold():
                 return
+        if keep:
+            self._key_old = True
+            return
+        self._key_old = False
         self._key_stale = True
         self._attr_native_value = None  # type: ignore[attr-defined]
 
@@ -755,8 +766,20 @@ class _StaleWhenAbsent:
         """Start the clock at the restored state's time, if it held a value."""
         state = await self.async_get_last_state()  # type: ignore[attr-defined]
         if state is not None and self._attr_native_value is not None:  # type: ignore[attr-defined]
-            self._key_last_seen = state.last_updated
+            # An old value's last_updated is when it went old; its
+            # last_read attribute is when the device last sent it.
+            read = dt_util.parse_datetime(str(state.attributes.get("last_read", "")))
+            self._key_last_seen = read or state.last_updated
         self._pushes_handled = self.coordinator.push_count  # type: ignore[attr-defined]
+
+    def _old_value_attributes(self) -> dict[str, Any]:
+        """``stale`` and ``last_read`` while a kept value is old, else none."""
+        if not self._key_old:
+            return {}
+        attrs: dict[str, Any] = {"stale": True}
+        if self._key_last_seen is not None:
+            attrs["last_read"] = self._key_last_seen.isoformat()
+        return attrs
 
     @property
     def available(self) -> bool:
@@ -806,6 +829,11 @@ class MeatPiSensorEntity(_StaleWhenAbsent, MeatPiEntity, RestoreSensor):
         else:
             self._dropped_value_reported = False
         return numeric
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """The sensor's attributes, plus the old-value marks (see _StaleWhenAbsent)."""
+        return {**self._attr_extra_state_attributes, **self._old_value_attributes()}
 
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
@@ -1175,6 +1203,11 @@ class MeatPiPidSensorEntity(_StaleWhenAbsent, MeatPiEntity, RestoreSensor):
         if isinstance(value, float) and self._pid_key not in _UNROUNDED_PID_KEYS:
             return round(value, PID_VALUE_DECIMALS)
         return value
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """The old-value marks while a kept value is old (see _StaleWhenAbsent)."""
+        return self._old_value_attributes() or None
 
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""

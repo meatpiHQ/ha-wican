@@ -228,6 +228,47 @@ async def test_keep_last_values_keeps_in_every_case(
 
     assert _state(hass, FUEL) == "13"
     assert _state(hass, UPTIME) == "5025"
+    # A marked push marks the kept value old; an unmarked one says nothing.
+    for entity_id in (FUEL, UPTIME):
+        attrs = hass.states.get(entity_id).attributes
+        assert attrs.get("stale") is (True if marker else None)
+        assert ("last_read" in attrs) is bool(marker)
+
+
+async def test_old_value_marks_clear_when_a_reading_arrives(
+    device: MeatPiDeviceSimulator, hass: HomeAssistant,
+) -> None:
+    await device.async_setup(options=KEEP)
+    await device.push_and_settle(_full(device))
+    first_read = device.coordinator.last_push
+
+    await device.push_and_settle({**_soc_only(device), **SNAPSHOT})
+    old = hass.states.get(FUEL)
+    assert old.state == "13"
+    assert old.attributes["stale"] is True
+    assert old.attributes["last_read"] == first_read.isoformat()
+    # Another snapshot without it changes nothing: no write per push.
+    await device.push_and_settle({**_soc_only(device), **SNAPSHOT})
+    assert hass.states.get(FUEL).last_updated == old.last_updated
+
+    await device.push_and_settle(device.pids({"FUEL": 13}, CONFIG))
+    fresh = hass.states.get(FUEL)
+    assert fresh.state == "13"
+    assert "stale" not in fresh.attributes
+    assert "last_read" not in fresh.attributes
+
+
+async def test_turning_keep_off_retires_an_old_value(
+    device: MeatPiDeviceSimulator, hass: HomeAssistant,
+) -> None:
+    await device.async_setup(options=KEEP)
+    await device.push_and_settle(_full(device))
+    await device.push_and_settle({**_soc_only(device), **SNAPSHOT})
+    assert hass.states.get(FUEL).attributes["stale"] is True
+
+    device.coordinator._keep_last_values = False  # noqa: SLF001
+    await device.push_and_settle({**_soc_only(device), **SNAPSHOT})
+    assert _state(hass, FUEL) == "unavailable"
 
 
 # -- the markers are not data --------------------------------------------
@@ -294,6 +335,7 @@ async def test_null_value_is_kept_with_keep_last_values(
 
     assert _state(hass, FUEL) == "13"
     assert _state(hass, UPTIME) == "5025"
+    assert hass.states.get(FUEL).attributes["stale"] is True
 
 
 async def test_snapshot_false_is_unmarked(
