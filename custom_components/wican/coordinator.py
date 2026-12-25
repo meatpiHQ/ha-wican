@@ -12,10 +12,11 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import MAX_LENGTH_STATE_STATE, Platform
 from homeassistant.core import CALLBACK_TYPE, HassJob, HassJobType, callback
-from homeassistant.exceptions import ConfigEntryError
+from homeassistant.exceptions import ConfigEntryError, HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import async_get as async_get_restore_state
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -29,6 +30,7 @@ from .const import (
     HISTORY_DEVICE_SENSOR_KEYS,
     HISTORY_DEVICE_SOURCE,
     HISTORY_GAPS_MAX,
+    HISTORY_MAX_AGE_DAYS,
     HISTORY_PARTIAL_KEYS_MAX,
     HISTORY_TRIGGER_PARTIAL,
     HISTORY_TRIGGER_PUSH,
@@ -37,7 +39,9 @@ from .const import (
     MIN_DEVICE_STALE_SECONDS,
     PARTIAL_GAPS_SEEN,
     PARTIAL_INTERVAL_MAX,
+    PARTIAL_SAVE_DELAY,
     PARTIAL_STALE_FACTOR,
+    PARTIAL_STORAGE_VERSION,
     PUSH_MARKER_KEYS,
     PUSH_NEXT_KEY,
     PUSH_PARTIAL_KEY,
@@ -129,6 +133,16 @@ def _stored_state(hass: HomeAssistant, entity_id: str) -> StoredState | None:
     return data.last_states.get(entity_id)
 
 
+def partial_store_key(entry_id: str) -> str:
+    """The storage key of an entry's running partial period."""
+    return f"{DOMAIN}.partial_{entry_id}"
+
+
+async def async_remove_partial_store(hass: HomeAssistant, entry_id: str) -> None:
+    """Delete an entry's stored partial period (config entry removed)."""
+    await Store(hass, PARTIAL_STORAGE_VERSION, partial_store_key(entry_id)).async_remove()
+
+
 class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Class to manage fetching WiCAN data."""
 
@@ -160,6 +174,13 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._partial_since: float | None = None
         self._partial_keys: set[str] = set()
         self._partial_too_many = False
+        # The period running is kept across a restart: a full push after it
+        # still ends it from its real start (async_restore_partial_period).
+        self._partial_store: Store[dict[str, Any]] = Store(
+            hass,
+            PARTIAL_STORAGE_VERSION,
+            partial_store_key(config_entry.entry_id),
+        )
         # Why the catch-up that is due (or held for a normal wake) runs,
         # and why the last one that came due did (HISTORY_TRIGGER_*).
         self._catch_up_why: str | None = None
@@ -210,6 +231,7 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 gaps.append((self._partial_since, end, frozenset(self._partial_keys)))
                 del gaps[:-HISTORY_GAPS_MAX]
                 self._partial_since = end
+                self._save_partial_period()
         return gaps
 
     @property
@@ -473,6 +495,7 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # A device heard from before the restart may have gone quiet since:
         # know that before the health-check below runs.
         self.async_restore_last_push()
+        await self.async_restore_partial_period()
         # Initialize with empty data - webhook pushes will populate it
         await self.async_refresh()
         self._schedule_staleness_check()
@@ -548,7 +571,11 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_push_mode = "partial"
         else:
             self._last_push_mode = None
-        partial_ended = self._note_partial_period(data, now.timestamp())
+        partial_ended = self._note_partial_period(
+            data,
+            now.timestamp(),
+            None if previous_push is None else previous_push.timestamp(),
+        )
         self._note_partial_interval(
             data, previous_push if previous_partial else None, now,
         )
@@ -596,26 +623,39 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._partial_gaps_seen.append(min(seen, float(PARTIAL_INTERVAL_MAX)))
         self._partial_next = _next_seconds(data.get(PUSH_NEXT_KEY))
 
-    def _note_partial_period(self, data: dict[str, Any], now_ts: float) -> bool:
+    def _note_partial_period(
+        self, data: dict[str, Any], now_ts: float, previous_ts: float | None,
+    ) -> bool:
         """Follow the partial period at this push; True when this push ended one.
 
-        A partial period runs from the first partial push after one that
-        is not, to the first push that is not partial again. Its partial
+        A partial period runs from the push before its first partial push
+        (``previous_ts``: the last values of the keys it leaves out are from
+        then) to the first push that is not partial again. Its partial
         pushes carried some values only: the History fill writes the logged
         values of the others for that time, like those of a silence, and
-        leaves out the keys that arrived (history_states.py).
+        leaves out the keys that arrived (history_states.py). A silence
+        before the first partial push is a gap of its own; the two overlap
+        and are joined (history_states.gaps_of).
         """
         if self._last_push_mode == "partial":
+            changed = False
             if self._partial_since is None:
-                self._partial_since = now_ts
+                since = now_ts if previous_ts is None else min(previous_ts, now_ts)
+                self._partial_since = since
                 self._partial_keys = set()
                 self._partial_too_many = False
+                changed = True
             if not self._partial_too_many:
+                before = len(self._partial_keys)
                 self._partial_keys.update(_pushed_names(data))
                 if len(self._partial_keys) > HISTORY_PARTIAL_KEYS_MAX:
                     # which keys were live is not known: never filled
                     self._partial_too_many = True
                     self._partial_keys = set()
+                    changed = True
+                changed = changed or len(self._partial_keys) != before
+            if changed:
+                self._save_partial_period()
             return False
         if self._partial_since is None:
             return False
@@ -627,7 +667,55 @@ class MeatPiDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._partial_since = None
         self._partial_keys = set()
         self._partial_too_many = False
+        self._save_partial_period()
         return True
+
+    def _partial_period_to_store(self) -> dict[str, Any]:
+        """The period running as it is stored (JSON); since None: none runs."""
+        return {
+            "since": self._partial_since,
+            "keys": sorted(self._partial_keys),
+            "too_many": self._partial_too_many,
+        }
+
+    def _save_partial_period(self) -> None:
+        """Write the period running soon (and at Home Assistant's stop)."""
+        self._partial_store.async_delay_save(
+            self._partial_period_to_store, PARTIAL_SAVE_DELAY,
+        )
+
+    async def async_restore_partial_period(self) -> None:
+        """Pick up the partial period that was running before a restart.
+
+        Without it a restart in the middle of one would leave the values
+        its partial pushes left out unfilled from its start to the restart.
+        One stored in another shape, from the future or older than the log
+        is read back (HISTORY_MAX_AGE_DAYS) is dropped.
+        """
+        if self._partial_since is not None:
+            return
+        try:
+            stored = await self._partial_store.async_load()
+        except (HomeAssistantError, ValueError):
+            _LOGGER.debug("Ignoring an unreadable partial period store", exc_info=True)
+            return
+        if not isinstance(stored, dict):
+            return
+        since, keys = stored.get("since"), stored.get("keys")
+        if isinstance(since, bool) or not isinstance(since, (int, float)):
+            return
+        now_ts = dt_util.utcnow().timestamp()
+        if not isfinite(since) or not (
+            now_ts - HISTORY_MAX_AGE_DAYS * 86400 < since <= now_ts
+        ):
+            return
+        if not isinstance(keys, list) or len(keys) > HISTORY_PARTIAL_KEYS_MAX:
+            return
+        self._partial_since = float(since)
+        self._partial_keys = {key for key in keys if isinstance(key, str)}
+        self._partial_too_many = stored.get("too_many") is True
+        if self._partial_too_many:
+            self._partial_keys = set()
 
     def _catch_up_due(
         self, gap_ended: bool, status: Any, *, partial_ended: bool = False,

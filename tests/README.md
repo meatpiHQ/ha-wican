@@ -31,6 +31,11 @@ Key building blocks:
   the catch-up at its end (held by a short wake, named in the record), the
   live keys left out of the states and a silence inside it filling every
   key (real recorder), stored gaps of the old form.
+- `test_partial_restart.py`: a partial period running is stored (its start,
+  its live keys) and cleared at its end, still filled from its start after
+  a restart, a stored one with too many keys never filled, one of another
+  shape, from the future or too old dropped, and the store deleted with
+  the entry.
 - `test_partial_staleness.py`: the staleness threshold while pushes are
   partial (`next_s`, the gaps seen, the normal threshold back at a full
   push, a bad `next_s`).

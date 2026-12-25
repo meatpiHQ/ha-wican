@@ -466,6 +466,10 @@ MIN_DEVICE_STALE_SECONDS = 120
 PARTIAL_STALE_FACTOR = 2.5
 PARTIAL_INTERVAL_MAX = 3600
 PARTIAL_GAPS_SEEN = 4
+# The partial period still running is kept across a restart of Home
+# Assistant (coordinator.py): since when, and the keys that arrived live.
+PARTIAL_STORAGE_VERSION = 1
+PARTIAL_SAVE_DELAY = 10  # seconds a change waits for its write
 
 # What the entities that carry a device reading (status and PID sensors, the
 # location) show while the device is away. False: they go unavailable with

@@ -113,7 +113,7 @@ from .const import (
     WEBHOOK_REV_LENGTH,
     WEBHOOK_REV_MAX_LENGTH,
 )
-from .coordinator import MeatPiDataUpdateCoordinator
+from .coordinator import MeatPiDataUpdateCoordinator, async_remove_partial_store
 from .devices import (
     DEVICE_TYPE_WICAN,
     DEVICE_TYPE_WICAN_USB,
@@ -1589,6 +1589,7 @@ async def async_remove_entry(
     ir.async_delete_issue(hass, DOMAIN, _firmware_repair_issue_id(entry))
     await async_remove_history_store(hass, entry)
     await async_remove_history_log(hass, entry)
+    await async_remove_partial_store(hass, entry.entry_id)
     # A device that cannot be told now learns it from the answer to its
     # next post: the webhook answers 410 Gone from here on.
     webhook_id = entry.data.get(CONF_WEBHOOK_ID)

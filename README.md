@@ -408,14 +408,14 @@ What to expect:
 A time of **partial pushes** is filled in too. A push marked
 `"partial": true` (a slow mesh relay, or a short list of values sent over a
 metered LTE uplink) carries only some values, and Home Assistant is never
-silent through such a time, so there is no gap. From the first partial push
-to the first push that is not partial (the car is home again), the values
-those pushes left out are written from the log as states of that time. The
-values that did arrive in them were live: their logged values are left out
-of that time, so live and logged points never mix on one graph. A silence
-inside that time is a gap of its own and fills every value. Home Assistant
-does not remember a partial time across its own restart: one that was
-running then is filled from the restart on only.
+silent through such a time, so there is no gap. From the last full push
+before the first partial push to the first push that is not partial again
+(the car is home again), the values those pushes left out are written from
+the log as states of that time. The values that did arrive in them were
+live: their logged values are left out of that time, so live and logged
+points never mix on one graph. A silence inside that time is a gap of its
+own and fills every value. A partial time that is running is kept across a
+restart of Home Assistant, so it is still filled from its start.
 
 The sync runs automatically when the device reconnects after a gap or ends
 a time of partial pushes (not in a wake of a few seconds in which it only

@@ -171,15 +171,17 @@ async def test_a_partial_period_that_ends_starts_the_catch_up(
     mock_config_entry: MockConfigEntry,
     freezer: FrozenDateTimeFactory,
 ) -> None:
-    """First partial push to the first push that is not partial, with its keys."""
+    """The push before the first partial push to the first push that is not partial."""
     freezer.move_to(T0)
     entry = await _entry(hass, mock_config_entry)
     coordinator = entry.runtime_data.coordinator
     device_id = entry.data.get("device_id")
 
+    # the period starts at the push before it: the last values of the
+    # keys it leaves out are from then
+    start = dt_util.utcnow().timestamp()
     assert coordinator.handle_webhook_data(_pids(device_id, SOC=80, FUEL=13)) is False
     freezer.tick(timedelta(seconds=20))
-    start = dt_util.utcnow().timestamp()
     assert coordinator.handle_webhook_data({**_pids(device_id, SOC=79), **PARTIAL}) is False
     freezer.tick(timedelta(seconds=20))
     # a key that arrives as null was written live too (unavailable)
