@@ -180,6 +180,9 @@ HISTORY_TRIGGER_BUTTON = "button"
 HISTORY_TRIGGER_FOLLOWUP = "followup"
 HISTORY_TRIGGER_RATE_LIMIT = "after_rate_limit"
 HISTORY_TRIGGER_KEPT = "kept_hours"
+# A partial period ended: the first push that is not partial after partial
+# ones (a slow or metered link, a relay). The catch-up fills what they left out.
+HISTORY_TRIGGER_PARTIAL = "partial_period_ended"
 # Why a trigger started no run.
 HISTORY_NOT_RUN_OPTION_OFF = "option_off"
 HISTORY_NOT_RUN_NO_LOGGER = "no_data_logger"
@@ -242,7 +245,11 @@ MAX_HISTORY_STATES_STEP = 3600
 # A run over it widens its spacing instead (history_states.py).
 HISTORY_STATES_MAX_PER_RUN = 50_000
 HISTORY_STATES_WRITE_TIMEOUT = 120  # seconds the recorder gets for one write
-HISTORY_GAPS_MAX = 16  # silences remembered until the log was read over them
+HISTORY_GAPS_MAX = 16  # silences and partial periods remembered until the log was read over them
+# The keys a partial period remembers as live (they arrived in its pushes).
+# Past this the period is not filled at all: a key that was live and not
+# remembered would get logged states among its live ones.
+HISTORY_PARTIAL_KEYS_MAX = 200
 CATALOG_MAX_RECORDER_SCHEMAS = 64
 
 # The GPS track (2026-11-06): the device serves the recorded fix as a GPX
@@ -403,6 +410,14 @@ MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 # a buggy firmware emitting rotating keys must not grow memory forever.
 MAX_COORDINATOR_KEYS = 32
 
+# Top-level keys of a push that describe the push, not the device: the
+# firmware marks a complete snapshot; a reduced push (a slow or metered
+# link, a relay) marks itself partial. Never stored as data.
+PUSH_SNAPSHOT_KEY = "snapshot"
+PUSH_PARTIAL_KEY = "partial"
+PUSH_NEXT_KEY = "next_s"  # a partial push: seconds until the next push
+PUSH_MARKER_KEYS = frozenset({PUSH_SNAPSHOT_KEY, PUSH_PARTIAL_KEY, PUSH_NEXT_KEY})
+
 # Device API levels (capability probe result)
 API_LEVEL_LEGACY = 0  # webhook-only firmware (pre-V6)
 API_LEVEL_V6 = 6  # full /api/* HTTP surface
@@ -442,6 +457,19 @@ WICAN_DATA_UPDATE_INTERVAL = 300  # seconds (5 minutes)
 # data within max(post_interval * DEVICE_STALE_FACTOR, MIN_DEVICE_STALE_SECONDS).
 DEVICE_STALE_FACTOR = 5
 MIN_DEVICE_STALE_SECONDS = 120
+# While the latest push was partial (a slow or metered link, a relay), the
+# next one may come later than that: the threshold is at least this many
+# times the expected interval. The interval is the push's ``next_s`` (seconds
+# to the next push, sent by the firmware in reduced pushes) or, without
+# one, the lower median of the last few gaps seen between partial pushes. Either
+# is taken up to PARTIAL_INTERVAL_MAX.
+PARTIAL_STALE_FACTOR = 2.5
+PARTIAL_INTERVAL_MAX = 3600
+PARTIAL_GAPS_SEEN = 4
+# The partial period still running is kept across a restart of Home
+# Assistant (coordinator.py): since when, and the keys that arrived live.
+PARTIAL_STORAGE_VERSION = 1
+PARTIAL_SAVE_DELAY = 10  # seconds a change waits for its write
 
 # What the entities that carry a device reading (status and PID sensors, the
 # location) show while the device is away. False: they go unavailable with

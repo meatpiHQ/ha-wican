@@ -695,7 +695,99 @@ async def async_setup_entry(
     config_entry.async_on_unload(unsub)
 
 
-class MeatPiSensorEntity(MeatPiEntity, RestoreSensor):
+class _StaleWhenAbsent:
+    """Retire a reading whose key stopped appearing in the device's pushes.
+
+    Only a push that says what its absence means retires a value: a
+    snapshot push (the device has no current value) at once, a partial push
+    (a reduced push by design) once the key has been missing for longer than the
+    coordinator's staleness threshold. Unmarked pushes (changed-values
+    mode, older firmware) omit unchanged values for hours and never retire
+    anything. With the keep-last-values option the value stays instead,
+    marked old: the attributes ``stale: true`` and ``last_read`` (when the
+    device last sent it) appear until a fresh reading arrives, so a
+    dashboard can show it greyed with its time. They change only when a
+    value goes old or comes back, never on every push. A retired entity
+    stays unavailable (its old value dropped, never re-shown) until the key
+    arrives again; a health-check or option change alone never brings it
+    back.
+    """
+
+    _key_last_seen: datetime | None = None
+    _key_stale = False
+    _key_old = False
+    _pushes_handled = 0
+
+    def _is_new_push(self) -> bool:
+        """Whether a push arrived since this entity last looked."""
+        count = self.coordinator.push_count  # type: ignore[attr-defined]
+        if count == self._pushes_handled:
+            return False
+        self._pushes_handled = count
+        return True
+
+    def _key_arrived(self) -> None:
+        self._key_last_seen = self.coordinator.last_push  # type: ignore[attr-defined]
+        self._key_stale = False
+        self._key_old = False
+
+    def _key_missed(self, section_present: bool, *, gone: bool = False) -> None:
+        """Handle a push that did not carry a value for this entity's key.
+
+        ``section_present`` is whether the push carried this key's section
+        at all (``status`` / ``autopid_data``); without it nothing is said
+        about the key. ``gone`` is an explicit null: the device says the
+        value went away, whatever kind of push it is.
+        """
+        coordinator = self.coordinator  # type: ignore[attr-defined]
+        mode = coordinator.last_push_mode
+        keep = coordinator.keep_last_values
+        if (
+            self._key_stale
+            or (self._key_old and keep)
+            or not section_present
+            or (mode is None and not gone)
+        ):
+            return
+        if mode == "partial" and not gone:
+            if self._key_last_seen is None:
+                return
+            age = (dt_util.utcnow() - self._key_last_seen).total_seconds()
+            if age <= coordinator.staleness_threshold():
+                return
+        if keep:
+            self._key_old = True
+            return
+        self._key_old = False
+        self._key_stale = True
+        self._attr_native_value = None  # type: ignore[attr-defined]
+
+    async def _restore_key_age(self) -> None:
+        """Start the clock at the restored state's time, if it held a value."""
+        state = await self.async_get_last_state()  # type: ignore[attr-defined]
+        if state is not None and self._attr_native_value is not None:  # type: ignore[attr-defined]
+            # An old value's last_updated is when it went old; its
+            # last_read attribute is when the device last sent it.
+            read = dt_util.parse_datetime(str(state.attributes.get("last_read", "")))
+            self._key_last_seen = read or state.last_updated
+        self._pushes_handled = self.coordinator.push_count  # type: ignore[attr-defined]
+
+    def _old_value_attributes(self) -> dict[str, Any]:
+        """``stale`` and ``last_read`` while a kept value is old, else none."""
+        if not self._key_old or self._attr_native_value is None:  # type: ignore[attr-defined]
+            return {}
+        attrs: dict[str, Any] = {"stale": True}
+        if self._key_last_seen is not None:
+            attrs["last_read"] = self._key_last_seen.isoformat()
+        return attrs
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while the key is retired, else follow the device."""
+        return not self._key_stale and super().available  # type: ignore[misc]
+
+
+class MeatPiSensorEntity(_StaleWhenAbsent, MeatPiEntity, RestoreSensor):
     """A sensor entity."""
 
     __slots__ = ("_attr_extra_state_attributes", "_attr_native_value", "_dropped_value_reported")
@@ -738,18 +830,34 @@ class MeatPiSensorEntity(MeatPiEntity, RestoreSensor):
             self._dropped_value_reported = False
         return numeric
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """The sensor's attributes, plus the old-value marks (see _StaleWhenAbsent)."""
+        return {**self._attr_extra_state_attributes, **self._old_value_attributes()}
+
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
         key = self.entity_description.key
         data = self.coordinator.data or {}
         status = data.get("status", {})
-        if not isinstance(status, dict) or key not in status:
-            # Partial pushes are normal: keep the last value. But the
-            # state must still be written, or an availability flip (the
-            # staleness health-check failing or recovering, the
-            # keep-last-values option changing) would never render and
-            # this entity would keep showing its old value as available
-            # while every sibling goes unavailable.
+        arrived = False
+        if self._is_new_push():
+            # Only a push carrying the key counts as a fresh reading.
+            section = "status" in self.coordinator.last_push_keys
+            has_key = section and isinstance(status, dict) and key in status
+            arrived = has_key and status[key] is not None
+            if arrived:
+                self._key_arrived()
+            else:
+                self._key_missed(section, gone=has_key)
+        if not arrived:
+            # Partial pushes are normal: keep the last value unless the push
+            # says its absence means something (see _StaleWhenAbsent). The state is still written, or an
+            # availability flip (the staleness health-check failing or
+            # recovering, the keep-last-values option changing, the key
+            # retiring) would never render and this entity would keep
+            # showing its old value as available while every sibling
+            # goes unavailable.
             self.async_write_ha_state()
             return
 
@@ -780,6 +888,7 @@ class MeatPiSensorEntity(MeatPiEntity, RestoreSensor):
             self._attr_native_value = self._usable_value(
                 self.entity_description.key, state.native_value,
             )
+        await self._restore_key_age()
 
         await super().async_added_to_hass()
 
@@ -1020,7 +1129,7 @@ class MeatPiBatteryLowTimeSensorEntity(MeatPiEntity, RestoreSensor):
         await super().async_added_to_hass()
 
 
-class MeatPiPidSensorEntity(MeatPiEntity, RestoreSensor):
+class MeatPiPidSensorEntity(_StaleWhenAbsent, MeatPiEntity, RestoreSensor):
     """Dynamic PID sensor entity."""
 
     __slots__ = (
@@ -1095,16 +1204,33 @@ class MeatPiPidSensorEntity(MeatPiEntity, RestoreSensor):
             return round(value, PID_VALUE_DECIMALS)
         return value
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """The old-value marks while a kept value is old (see _StaleWhenAbsent)."""
+        return self._old_value_attributes() or None
+
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
         data = self.coordinator.data or {}
         pid_data = data.get("autopid_data", {})
-        if isinstance(pid_data, dict) and self._pid_key in pid_data:
-            self._attr_native_value = self._usable_value(pid_data[self._pid_key])
-        # Always write, even when this PID is absent from the push (the
-        # vehicle may have stopped reporting it): availability flips from
-        # the staleness health-check or the keep-last-values option must
-        # render on restored PID sensors too, not leave them frozen.
+        if self._is_new_push():
+            # Only a push carrying this PID counts as a fresh reading.
+            section = "autopid_data" in self.coordinator.last_push_keys
+            has_key = (
+                section and isinstance(pid_data, dict) and self._pid_key in pid_data
+            )
+            if has_key and pid_data[self._pid_key] is not None:
+                self._key_arrived()
+                self._attr_native_value = self._usable_value(pid_data[self._pid_key])
+            else:
+                self._key_missed(section, gone=has_key)
+        # Always write, even when this PID is absent from the push, so
+        # availability flips (health-check, keep-last-values option, the PID
+        # retiring) render. An absent PID keeps its value unless the push
+        # says its absence means something (a snapshot, or a partial push once
+        # the PID is past the staleness threshold) and keep-last-values is
+        # off; then it is unavailable until the PID arrives again (see
+        # _StaleWhenAbsent).
         self.async_write_ha_state()
 
     @callback

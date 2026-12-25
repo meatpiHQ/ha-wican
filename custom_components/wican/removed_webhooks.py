@@ -186,6 +186,11 @@ async def async_release_webhook_at(
     also gives the https ``endpoint``); a device that shows another
     certificate gets no request, and the caller takes that as no answer.
 
+    A firmware that hides the webhook id (``url_masked``, fork build
+    6.0.0-beta.1912) cannot be matched here: it is asked to clear only the
+    webhook an id names (``DELETE /api/webhook?id=``), and answers 409 when
+    it posts elsewhere.
+
     True: cleared. False: the device answered and keeps its settings.
     None: no usable answer at this address, another one may give it (a
     device that refuses the token answers 401: no usable answer either).
@@ -200,7 +205,8 @@ async def async_release_webhook_at(
     settings = json_loads(body)
     if not isinstance(settings, dict):
         return None
-    if not settings_name_webhook(settings, webhook_ids):
+    masked = settings.get("url_masked") is True
+    if not masked and not settings_name_webhook(settings, webhook_ids):
         _LOGGER.debug(
             "The device at %s posts elsewhere by now; its webhook is left alone",
             endpoint,
@@ -213,9 +219,49 @@ async def async_release_webhook_at(
             endpoint,
         )
         return False
+    if masked:
+        return await _async_clear_by_id(session, endpoint, webhook_ids, extra)
+    return await _async_clear(session, endpoint, extra)
+
+
+async def _async_clear(
+    session: ClientSession, endpoint: URL, extra: Mapping[str, Any],
+) -> bool | None:
+    """Clear the webhook of a device whose settings were matched here."""
     response = await session.delete(str(endpoint), **extra)
     await response.read()
     if response.status >= HTTPStatus.MULTIPLE_CHOICES:
         return None
     _LOGGER.info("Device webhook cleared at %s: the device stops posting", endpoint)
     return True
+
+
+async def _async_clear_by_id(
+    session: ClientSession,
+    endpoint: URL,
+    webhook_ids: Collection[str],
+    extra: Mapping[str, Any],
+) -> bool | None:
+    """Clear the webhook of a device that hides it, by naming its id.
+
+    The device checks the id against its own address and answers 409 when
+    it names another webhook, so the id never has to be read back.
+    """
+    for webhook_id in webhook_ids:
+        response = await session.delete(
+            str(endpoint), params={"id": webhook_id}, **extra,
+        )
+        await response.read()
+        if response.status == HTTPStatus.CONFLICT:
+            continue
+        if response.status >= HTTPStatus.MULTIPLE_CHOICES:
+            return None
+        _LOGGER.info(
+            "Device webhook cleared at %s: the device stops posting", endpoint,
+        )
+        return True
+    _LOGGER.debug(
+        "The device at %s posts elsewhere by now; its webhook is left alone",
+        endpoint,
+    )
+    return False

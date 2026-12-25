@@ -150,6 +150,12 @@ class SimulatedWebhookFirmware:
     in on (False: plain http to a public address, a Wi-Fi network marked
     untrusted). ``pinned`` is the user's ``manual_override`` on the device:
     it ignores a registration and a reply, and reports no revision.
+
+    ``masks_url`` is a firmware that hides the webhook id (fork build
+    6.0.0-beta.1912): ``GET /api/webhook`` serves each address as scheme,
+    host and the id's last 4 characters with ``url_masked: true``, and
+    ``DELETE /api/webhook?id=<id>`` clears only when the id names an
+    address, else answers 409.
     """
 
     URL_MAX = 191
@@ -163,6 +169,7 @@ class SimulatedWebhookFirmware:
         self.reads_replies = reads_replies
         self.trusts_replies = True
         self.pinned = False
+        self.masks_url = False
         self.url = ""
         self.urls: list[str] = []
         self.enabled = False
@@ -236,16 +243,36 @@ class SimulatedWebhookFirmware:
         self.interval = settings["interval"]
         self.rev = settings["rev"]
 
+    @staticmethod
+    def masked(url: str) -> str:
+        """An address as a ``masks_url`` firmware shows it."""
+        if not url:
+            return ""
+        parsed = URL(url)
+        last = url.rstrip("/").rsplit("/", 1)[-1]
+        tail = last[-4:] if len(last) >= 16 else ""
+        return f"{parsed.scheme}://{parsed.host}:{parsed.port}/\u2026{tail}"
+
+    def names_id(self, webhook_id: str) -> bool:
+        """Whether an address ends in exactly ``/api/webhook/<id>``."""
+        path = f"/api/webhook/{webhook_id}"
+        return bool(webhook_id) and any(
+            URL(url).path == path for url in [self.url, *self.urls] if url
+        )
+
     def shape(self) -> dict[str, Any]:
         """The body of ``GET /api/webhook`` (and of a registration's answer)."""
+        show = self.masked if self.masks_url else str
         body: dict[str, Any] = {
-            "url": self.url,
+            "url": show(self.url),
             "enabled": self.enabled,
             "interval": self.interval,
             "manual_override": self.pinned,
         }
+        if self.masks_url:
+            body["url_masked"] = True
         if len(self.urls) > 1:
-            body["urls"] = list(self.urls)
+            body["urls"] = [show(url) for url in self.urls]
         if self.reads_replies:
             body["rev"] = self.reported_rev() or ""
         return body
@@ -947,6 +974,16 @@ class SimulatedDeviceApi:
             status, body = firmware.register(data)
             return self._json(method, url, body, status=status)
         if verb == "DELETE":
+            if firmware.masks_url and url.query_string:
+                ids = url.query.getall("id", [])
+                if len(ids) != 1 or not firmware.names_id(ids[0]):
+                    return self._json(
+                        method,
+                        url,
+                        {"error": "the webhook set on this device is another one: "
+                                  "left as it is"},
+                        status=409,
+                    )
             firmware.changed_on_device(url="", urls=[], enabled=False)
             return AiohttpClientMockResponse(method, url, status=204)
         return self._json(method, url, firmware.shape())

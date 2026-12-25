@@ -99,6 +99,7 @@ from .const import (
     HISTORY_MAX_FILES_PER_SYNC,
     HISTORY_MAX_PIDS_PER_SYNC,
     HISTORY_MAX_ROWS_PER_SYNC,
+    HISTORY_PARTIAL_KEYS_MAX,
     HISTORY_STORAGE_VERSION,
     HISTORY_TS_MS_THRESHOLD,
     MAX_PID_KEY_LENGTH,
@@ -121,6 +122,7 @@ if TYPE_CHECKING:
 
     from . import MeatPiConfigEntry
     from .api import MeatPiApiClient
+    from .history_states import Gap
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -788,36 +790,68 @@ class HistorySync:
         await self._store.async_save(data)
 
     @staticmethod
-    def _stored_gaps(data: dict[str, Any]) -> list[tuple[float, float]]:
-        gaps: list[tuple[float, float]] = []
+    def _stored_gaps(data: dict[str, Any]) -> list[Gap]:
+        """The stored gaps: [start, end] a silence, [start, end, [keys]] a partial period.
+
+        A silence is stored as it always was. A partial period adds the
+        keys that arrived in it, which its fill leaves out. One of another
+        shape, or with more keys than are kept, is dropped: filled without
+        its keys it would write logged states among live ones.
+        """
+        gaps: list[Gap] = []
         raw = data.get("gaps")
         for item in raw if isinstance(raw, list) else []:
-            if isinstance(item, (list, tuple)) and len(item) == 2:
-                start, end = _coerce_float(item[0]), _coerce_float(item[1])
-                if start is not None and end is not None and end > start:
-                    gaps.append((start, end))
+            if not isinstance(item, (list, tuple)) or len(item) not in (2, 3):
+                continue
+            start, end = _coerce_float(item[0]), _coerce_float(item[1])
+            if start is None or end is None or end <= start:
+                continue
+            if len(item) == 2:
+                gaps.append((start, end))
+                continue
+            keys = item[2]
+            if isinstance(keys, list) and len(keys) <= HISTORY_PARTIAL_KEYS_MAX:
+                gaps.append(
+                    (start, end, frozenset(key for key in keys if isinstance(key, str))),
+                )
         return gaps
+
+    @staticmethod
+    def _gap_to_store(gap: Gap) -> list[Any]:
+        """A gap as it is stored (JSON): the keys of a period sorted, as a list."""
+        if len(gap) == 3:
+            return [gap[0], gap[1], sorted(gap[2])]
+        return [gap[0], gap[1]]
 
     async def _async_note_gaps(self, runtime: Any, now_ts: float) -> None:
         """Remember the silences that ended since the last run.
 
         A gap is (the last push before a silence, the push that ended it):
-        the time Home Assistant has no states of the device's sensors. The
-        History fill writes the logged values of that time; a gap stays
-        until the log was read over it.
+        the time Home Assistant has no states of the device's sensors. A
+        partial period is (its first partial push, the push that ended it,
+        the keys that arrived in it): the time the other keys have none.
+        The History fill writes the logged values of that time; a gap stays
+        until the log was read over it. A period still running is handed
+        over up to ``now_ts``: this run reads its rows (history_states.py).
         """
         take = getattr(getattr(runtime, "coordinator", None), "take_data_gaps", None)
-        fresh = take() if callable(take) else []
+        fresh = take(now_ts) if callable(take) else []
         if not isinstance(fresh, list) or not fresh:
             return
         data = await self._async_load()
         gaps = self._stored_gaps(data)
         for item in fresh:
-            if isinstance(item, tuple) and len(item) == 2 and item[1] > item[0]:
+            if not isinstance(item, tuple) or len(item) not in (2, 3) or item[1] <= item[0]:
+                continue
+            if len(item) == 2:
                 gaps.append((float(item[0]), float(item[1])))
+            elif isinstance(item[2], frozenset) and len(item[2]) <= HISTORY_PARTIAL_KEYS_MAX:
+                gaps.append((float(item[0]), float(item[1]), item[2]))
         oldest = now_ts - HISTORY_MAX_AGE_DAYS * 86400
-        gaps = sorted({gap for gap in gaps if gap[1] > oldest})[-HISTORY_GAPS_MAX:]
-        await self._async_put(gaps=[list(gap) for gap in gaps])
+        kept = sorted(
+            {gap for gap in gaps if gap[1] > oldest}, key=lambda gap: (gap[0], gap[1], len(gap)),
+        )[-HISTORY_GAPS_MAX:]
+        await self._async_put(gaps=[self._gap_to_store(gap) for gap in kept])
 
     async def async_remove(self) -> None:
         """Delete the persisted marks (config entry removed)."""
@@ -1021,7 +1055,7 @@ class HistorySync:
     # -- the History page --------------------------------------------------
 
     def _state_series(
-        self, gaps: list[tuple[float, float]], after: float,
+        self, gaps: list[Gap], after: float,
     ) -> list[StateSeries]:
         """What this run's rows hold of the gaps, per sensor that takes states."""
         first = min(gap[0] for gap in gaps)
@@ -1038,14 +1072,16 @@ class HistorySync:
         for name, target in self._resolve_entities(list(by_name)).items():
             if target.on_off:
                 series.append(
-                    StateSeries(target.entity_id, by_name[name], float, 0, on_off=True),
+                    StateSeries(
+                        target.entity_id, by_name[name], float, 0, on_off=True, key=name,
+                    ),
                 )
                 continue
             convert = unit_converter(target.logged_unit, target.unit)
             if convert is not None:
                 series.append(
                     StateSeries(
-                        target.entity_id, by_name[name], convert, target.decimals,
+                        target.entity_id, by_name[name], convert, target.decimals, key=name,
                     ),
                 )
         return series
@@ -1076,6 +1112,7 @@ class HistorySync:
             "note": fill.note,
             "recorder_schema": fill.recorder_schema,
             "gaps": fill.gaps,
+            "partial_periods": fill.partial_periods,
             "rows_in_gaps": fill.rows_in_gaps,
             "states_written": fill.states_written,
             "sensors": fill.sensors,
@@ -1098,7 +1135,7 @@ class HistorySync:
         ):
             # the log was read to its end: every silence that ended before
             # this run is dealt with (a write that failed is tried again)
-            left = [list(gap) for gap in gaps if gap[1] > now_ts]
+            left = [self._gap_to_store(gap) for gap in gaps if gap[1] > now_ts]
             if len(left) != len(gaps):
                 updates["gaps"] = left or None  # None removes the key
         if updates:

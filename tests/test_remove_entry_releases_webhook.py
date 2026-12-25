@@ -238,3 +238,76 @@ async def test_entry_without_webhook_or_address_is_not_asked(
     assert await _async_release_device_webhook(hass, no_webhook) is False
     assert await _async_release_device_webhook(hass, no_address) is False
     assert aioclient_mock.call_count == 0
+
+
+# A firmware that hides the webhook id (fork build 6.0.0-beta.1912): the
+# address cannot be matched here, the device checks the id itself.
+
+
+async def _masked_device(
+    hass: HomeAssistant, hass_client: Any, aioclient_mock: Any,
+) -> MeatPiDeviceSimulator:
+    sim = await _device(hass, hass_client, aioclient_mock)
+    sim.firmware.masks_url = True
+    assert sim.webhook_id not in sim.firmware.shape()["url"]
+    return sim
+
+
+async def test_masked_device_is_cleared_by_its_id(
+    hass: HomeAssistant, hass_client: Any, aioclient_mock: Any,
+) -> None:
+    """The device is asked to clear the webhook its id names, and does."""
+    sim = await _masked_device(hass, hass_client, aioclient_mock)
+
+    await _remove(hass, sim)
+
+    assert _cleared(sim) == 1
+    assert sim.firmware.url == ""
+    assert not sim.firmware.enabled
+    deletes = [
+        url for method, url, *_ in aioclient_mock.mock_calls
+        if method.upper() == "DELETE" and url.path == "/api/webhook"
+    ]
+    assert [url.query.get("id") for url in deletes] == [sim.webhook_id]
+
+
+async def test_masked_device_posting_elsewhere_is_left_alone(
+    hass: HomeAssistant, hass_client: Any, aioclient_mock: Any,
+) -> None:
+    """The device answers 409 for another webhook: it keeps its settings."""
+    sim = await _masked_device(hass, hass_client, aioclient_mock)
+    elsewhere = "http://other-ha.local:8123/api/webhook/another_hook_of_another_ha"
+    sim.firmware.changed_on_device(url=elsewhere, urls=[elsewhere])
+
+    await _remove(hass, sim)
+
+    assert _cleared(sim) == 1  # asked, and refused
+    assert sim.firmware.url == elsewhere
+    assert sim.firmware.enabled
+
+
+async def test_masked_device_cleared_by_its_second_address(
+    hass: HomeAssistant, hass_client: Any, aioclient_mock: Any,
+) -> None:
+    """The id names the failover address: the device clears it too."""
+    sim = await _masked_device(hass, hass_client, aioclient_mock)
+    first = "https://ha.example.org/api/webhook/replaced_by_another_entry"
+    second = f"http://192.168.1.2:8123/api/webhook/{sim.webhook_id}"
+    sim.firmware.changed_on_device(url=first, urls=[first, second])
+
+    await _remove(hass, sim)
+
+    assert sim.firmware.url == ""
+
+
+async def test_masked_device_pinned_is_not_asked(
+    hass: HomeAssistant, hass_client: Any, aioclient_mock: Any,
+) -> None:
+    """Manual override on the device: no clear is sent at all."""
+    sim = await _masked_device(hass, hass_client, aioclient_mock)
+    sim.firmware.pinned = True
+
+    await _remove(hass, sim)
+
+    assert _cleared(sim) == 0
+    assert sim.firmware.enabled

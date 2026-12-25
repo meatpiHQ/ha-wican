@@ -36,6 +36,16 @@ binary_sensor.py) is written the same way, as ``on`` and ``off``: when the
 car charged on a drive away from home is read from the History page as
 any other value is.
 
+A partial period is filled as a gap, per key. Partial pushes (``"partial":
+true``: a slow mesh relay, a short list over a metered uplink) carry some
+values only, and Home Assistant is never silent through them: no gap. From
+the first partial push to the first push that is not partial, the values
+those pushes left out have no states. Such a period comes with the keys
+that did arrive in it (the logged names: ``SOC``, ``device.batt_voltage``);
+those were live, and their logged values are left out of the period, so
+live and logged states never interleave. A silence inside the period is a
+gap of its own and fills every key for its span.
+
 One run writes ``HISTORY_STATES_MAX_PER_RUN`` states at most. A run that
 would write more widens the spacing for that run (1 s, then doubling) and
 says so in the log and in the diagnostics, instead of cutting the drive
@@ -94,6 +104,11 @@ _STATE_COLUMNS = (
     "origin_idx",
 )
 
+# A gap: (the last push before a silence, the push that ended it), or a
+# partial period: (its first partial push, the push that ended it, the keys
+# that arrived in it). Epoch seconds.
+Gap = tuple[float, float] | tuple[float, float, frozenset[str]]
+
 # One log line per reason and Home Assistant run, not one per sync.
 _SAID: set[str] = set()
 
@@ -112,6 +127,7 @@ class StateSeries:
     convert: Callable[[float], float]  # logged unit -> the unit of the states
     decimals: int = 3
     on_off: bool = False  # a binary sensor: its states are "on" and "off"
+    key: str | None = None  # its logged name: a partial period may leave it out
 
 
 @dataclass(slots=True)
@@ -122,6 +138,7 @@ class StateFillResult:
     note: str | None = None  # why nothing was written, when that needs saying
     recorder_schema: int | None = None
     gaps: int = 0
+    partial_periods: int = 0  # of the gaps, the partial periods
     rows_in_gaps: int = 0
     states_written: int = 0
     sensors: int = 0
@@ -216,6 +233,29 @@ def points_in_gaps(
     return out
 
 
+def gaps_of(key: str | None, gaps: list[Gap]) -> list[tuple[float, float]]:
+    """The spans one sensor is filled over: its gaps, overlaps joined.
+
+    Every silence; and every partial period its key did not arrive in (a
+    series without a known key is filled by the silences only). A silence
+    inside a period overlaps it: such spans are joined, so no logged point
+    is written twice. Spans that only touch stay apart, as two silences
+    always did.
+    """
+    spans = sorted(
+        (gap[0], gap[1])
+        for gap in gaps
+        if len(gap) == 2 or (key is not None and key not in gap[2])
+    )
+    out: list[tuple[float, float]] = []
+    for start, end in spans:
+        if out and start < out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+    return out
+
+
 def thin(
     states: list[tuple[float, str]],
     min_step: float,
@@ -238,7 +278,7 @@ def thin(
 
 def select_states(
     series: list[StateSeries],
-    gaps: list[tuple[float, float]],
+    gaps: list[Gap],
     after_ts: float,
     result: StateFillResult,
     step: Any = DEFAULT_HISTORY_STATES_STEP,
@@ -254,7 +294,7 @@ def select_states(
     per_gap: dict[str, list[list[tuple[float, str]]]] = {}
     until = after_ts
     for item in series:
-        segments = points_in_gaps(item.points, gaps, after_ts)
+        segments = points_in_gaps(item.points, gaps_of(item.key, gaps), after_ts)
         if not segments:
             continue
         formatted: list[list[tuple[float, str]]] = []
@@ -411,7 +451,7 @@ async def async_fill_states(
     approved: Iterable[int],
     blocked: Iterable[int],
     series: list[StateSeries],
-    gaps: list[tuple[float, float]],
+    gaps: list[Gap],
     after_ts: float,
     step: Any = DEFAULT_HISTORY_STATES_STEP,
 ) -> StateFillResult:
@@ -420,7 +460,11 @@ async def async_fill_states(
     ``step``: the entry's spacing between two states of one sensor, in
     seconds (0 = every change the device logged).
     """
-    result = StateFillResult(gaps=len(gaps), step=coerce_step(step))
+    result = StateFillResult(
+        gaps=len(gaps),
+        partial_periods=sum(1 for gap in gaps if len(gap) == 3),
+        step=coerce_step(step),
+    )
     if not enabled:
         result.note = "switched off in the options"
         return result
