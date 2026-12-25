@@ -890,7 +890,9 @@ Removing the config entry unregisters the Home Assistant webhook and removes all
 entities. The device is told to stop sending data:
 
 - A device on firmware V6 that Home Assistant can reach at that moment has its
-  webhook cleared, when it still points to this entry.
+  webhook cleared, when it still points to this entry. A firmware that hides
+  the webhook's secret id from its settings (`url_masked`) is asked to clear
+  the webhook of this entry's id, and checks that id itself.
 - A device that is asleep or away then is told by the answer to its next post.
   The webhook of a removed entry answers `410 Gone`, and firmware 6.0.0-beta.11
   or later clears its webhook on that answer. If no MeatPi device is left in
